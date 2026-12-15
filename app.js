@@ -128,7 +128,8 @@ function startAudience() {
   const room = (params.get('room') || '').toUpperCase(); const via = params.get('via') || 'remote';
   const msg = $('#audMsg');
   const myId = uid();
-  const onMsg = (m) => { if (!m || !m.t) return; viewer.handle(m); if (m.t === 'slide') aud.classList.add('live'); };
+  let lastN = 0;
+  const onMsg = (m) => { if (!m || !m.t) return; if (m.n) { if (m.n <= lastN) return; lastN = m.n; } viewer.handle(m); if (m.t === 'slide') aud.classList.add('live'); };
 
   aud.addEventListener('click', () => {
     const el = document.documentElement; const rq = el.requestFullscreen || el.webkitRequestFullscreen;
@@ -144,13 +145,13 @@ function startAudience() {
   }
   msg.textContent = 'Aguardando o apresentador… (sala ' + room + ')';
 
-  if (via === 'local') {
+  if (via === 'local' || via === 'auto') {
     const bc = new BroadcastChannel('palco-' + room);
     bc.onmessage = (e) => onMsg(e.data);
     const hello = () => bc.postMessage({ t: 'hello', id: myId, via: 'local' });
     hello(); setInterval(() => bc.postMessage({ t: 'ping', id: myId }), 4000);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) hello(); });
-    return;
+    if (via === 'local') return;
   }
 
   // remoto (outro aparelho) via PeerJS
@@ -197,7 +198,7 @@ const isPptx = (f) => /\.pptx$/i.test(f.name) || f.type === 'application/vnd.ope
 function showLoad(msg, err) { const m = $('#loadMsg'); m.hidden = !msg; m.textContent = msg || ''; m.style.color = err ? 'var(--bad)' : 'var(--warn)'; }
 
 async function openPdf(file) {
-  await lib('vendor/pdf.min.js'); const L = window.pdfjsLib; L.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+  const L = await import('./vendor/pdf.min.mjs'); L.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.mjs';
   const pdf = await L.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
   return {
     name: file.name, key: `${file.name}|${file.size}|${pdf.numPages}`, count: pdf.numPages,
@@ -280,7 +281,9 @@ const Net = {
     this.bc = new BroadcastChannel('palco-' + this.room);
     this.bc.onmessage = (e) => this.onMsg(e.data, null);
   },
-  send(m) { try { this.bc.postMessage(m); } catch (e) { /* ok */ } for (const c of this.conns) if (c.open) { try { c.send(m); } catch (e) { /* ok */ } } },
+  n: 0,
+  stamp(m) { m.n = performance.timeOrigin + performance.now() + (++this.n) / 1000; return m; },
+  send(m) { this.stamp(m); try { this.bc.postMessage(m); } catch (e) { /* ok */ } for (const c of this.conns) if (c.open) { try { c.send(m); } catch (e) { /* ok */ } } },
   onMsg(m, conn) {
     if (!m || !m.t) return;
     if (m.t === 'hello' || m.t === 'ping') {
@@ -325,9 +328,9 @@ async function pushSlide() {
   Net.send({ t: 'slide', i, img: buf, w: sl.w, h: sl.h, strokes });
 }
 async function sendFull(conn) {
-  if (!S.aud) { const m = { t: 'black', on: S.black }; if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else Net.send(m); return; }
+  if (!S.aud) { const m = Net.stamp({ t: 'black', on: S.black }); if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else Net.send(m); return; }
   const { i, sl } = S.aud; const buf = await sl.buffer();
-  const msgs = [{ t: 'slide', i, img: buf, w: sl.w, h: sl.h, strokes: visibleStrokes(i) }, { t: 'black', on: S.black }];
+  const msgs = [Net.stamp({ t: 'slide', i, img: buf, w: sl.w, h: sl.h, strokes: visibleStrokes(i) }), Net.stamp({ t: 'black', on: S.black })];
   for (const m of msgs) { if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else { try { Net.bc.postMessage(m); } catch (e) { /* ok */ } } }
 }
 
@@ -490,7 +493,7 @@ function updateTv() {
 function renderTvDlg() {
   const base = location.origin + location.pathname.replace(/index\.html$/, '');
   $('#tvUrl').textContent = location.protocol === 'file:' ? '(hospede o app em https para usar este modo)' : base + '?view=audience';
-  $('#tvCode').textContent = Net.room; updatePeerUi();
+  $('#tvCode').textContent = Net.room; $('#tvLink').href = tvUrl(); updatePeerUi();
 }
 function updatePeerUi(err) {
   const st = Net.peerState, p = $('#peerState'), b = $('#enablePeer');
@@ -498,8 +501,16 @@ function updatePeerUi(err) {
   b.textContent = st === 'on' ? 'Conexão ativa ✓' : st === 'loading' ? 'Conectando…' : 'Ativar conexão';
   if (err) p.textContent = err; else if (st === 'on') p.textContent = 'Pronto. No outro aparelho, abra o endereço e digite o código acima.';
 }
+const IS_IPAD = /iPad|iPhone/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const IS_STANDALONE = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+const tvUrl = () => `${location.origin}${location.pathname}?view=audience&via=auto&room=${Net.room}`;
+async function copyTvUrl() {
+  try { await navigator.clipboard.writeText(tvUrl()); toast('Endereço da TV copiado. Cole em uma janela do Safari na tela externa.', 5000); }
+  catch (e) { toast('Toque e segure o endereço para copiar.', 4000); }
+}
 async function openTvWindow() {
-  const url = `${location.origin}${location.pathname}?view=audience&via=local&room=${Net.room}`;
+  Net.startPeer(); // permite a TV conectar mesmo se a janela abrir em outro contexto do Safari
+  const url = tvUrl();
   let feat = 'popup,width=1280,height=720';
   try {
     if (window.getScreenDetails) {
@@ -601,10 +612,12 @@ function buildUi() {
   $('#btnBlack').onclick = () => setBlack(!S.black); $('#btnFreeze').onclick = () => setFreeze(!S.freeze); $('#btnAnnTv').onclick = () => setShowAnn(!S.showAnn);
   $('#projIn').onchange = (e) => { if (e.target.files[0]) loadProject(e.target.files[0]); e.target.value = ''; };
   $('#btnOpen').onclick = () => $('#fileIn').click(); $('#fileIn').onchange = (e) => { handleFiles(e.target.files); e.target.value = ''; };
-  $('#btnTv').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; };
+  $('#btnTv').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); };
   $('#helpBtn0').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; };
   $('#dlgX').onclick = () => { $('#dlg').hidden = true; }; $('#dlg').addEventListener('click', (e) => { if (e.target.id === 'dlg') $('#dlg').hidden = true; });
-  $('#openTv').onclick = openTvWindow; $('#enablePeer').onclick = () => Net.startPeer(); $('#goClean').onclick = () => setClean(true); $('#cbExit').onclick = () => setClean(false);
+  document.body.classList.toggle('ipad', IS_IPAD);
+  $('#tvLink').addEventListener('click', (e) => { Net.startPeer(); if (!IS_IPAD) { e.preventDefault(); openTvWindow(); } });
+  $('#copyTv').onclick = copyTvUrl; $('#enablePeer').onclick = () => Net.startPeer(); $('#goClean').onclick = () => setClean(true); $('#cbExit').onclick = () => setClean(false);
   $('#btnMenu').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
   document.addEventListener('click', (e) => { if (!e.target.closest('#menu')) $('#menu').hidden = true; });
   $('#menu').addEventListener('click', (e) => {
