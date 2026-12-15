@@ -1,0 +1,666 @@
+/* Palco — apresentador de slides com tela de público separada.
+   Um único arquivo para os dois modos: ?view=audience (TV/monitor) e o console do apresentador. */
+(() => {
+'use strict';
+
+/* ================================================================
+   Utilitários
+================================================================ */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+const params = new URLSearchParams(location.search);
+const IS_AUD = params.get('view') === 'audience';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const uid = () => Math.random().toString(36).slice(2, 10);
+const mk = (tag, cls, parent) => { const e = document.createElement(tag); if (cls) e.className = cls; if (parent) parent.append(e); return e; };
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* cheio ou bloqueado */ } },
+};
+const libs = {};
+const lib = (src) => libs[src] || (libs[src] = new Promise((ok, err) => {
+  const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => err(new Error('Não foi possível carregar ' + src)); document.head.append(s);
+}));
+let toastT;
+function toast(msg, ms = 3200) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, ms); }
+const fmt = (s) => { s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60; return (h ? h + ':' + String(m).padStart(2, '0') : String(m).padStart(2, '0')) + ':' + String(ss).padStart(2, '0'); };
+/* Servidor de pareamento do PeerJS. Padrão: nuvem pública gratuita; dá para apontar para um próprio via localStorage 'palco-peer' = {host,port,path,secure}. */
+const PEER_OPTS = () => Object.assign({ debug: 0 }, store.get('palco-peer', {}));
+const ROOM_ALPHA = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const newRoom = () => Array.from({ length: 5 }, () => ROOM_ALPHA[Math.floor(Math.random() * ROOM_ALPHA.length)]).join('');
+
+/* ================================================================
+   Traço e caixa de slide (compartilhados por palco, preview e TV)
+   Coordenadas dos traços: x e y normalizados pela LARGURA do slide.
+================================================================ */
+const TEMP_HOLD = 2500, TEMP_FADE = 1000; // rabisco temporário: fica 2,5 s e some em 1 s
+function drawStroke(ctx, s, k, a = 1) {
+  const p = s.pts; if (!p || !p.length) return;
+  ctx.save(); ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = s.color; ctx.fillStyle = s.color; ctx.lineWidth = Math.max(1, s.w * k);
+  ctx.globalAlpha = a * (s.tool === 'hl' ? 0.38 : 1);
+  if (p.length === 1) { ctx.beginPath(); ctx.arc(p[0][0] * k, p[0][1] * k, ctx.lineWidth / 2, 0, Math.PI * 2); ctx.fill(); }
+  else {
+    ctx.beginPath(); ctx.moveTo(p[0][0] * k, p[0][1] * k);
+    for (let i = 1; i < p.length - 1; i++) { const mx = (p[i][0] + p[i + 1][0]) / 2 * k, my = (p[i][1] + p[i + 1][1]) / 2 * k; ctx.quadraticCurveTo(p[i][0] * k, p[i][1] * k, mx, my); }
+    const l = p[p.length - 1]; ctx.lineTo(l[0] * k, l[1] * k); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+class SlideBox {
+  constructor(root) {
+    this.root = root; root.classList.add('sbox');
+    this.frame = mk('div', 'frame', root);
+    this.img = mk('img', 'slide', this.frame); this.img.alt = ''; this.img.draggable = false;
+    this.ink = mk('canvas', 'ink', this.frame); this.ctx = this.ink.getContext('2d');
+    this.dot = mk('div', 'laser', this.frame);
+    this.ar = 16 / 9; this.k = 1; this.dpr = 1; this.strokes = []; this.live = new Map(); this.temps = []; this._raf = 0;
+    new ResizeObserver(() => this.layout()).observe(root);
+  }
+  setSlide(url, w, h) { this.ar = w / h; this.img.src = url; this.layout(); }
+  layout() {
+    const W = this.root.clientWidth, H = this.root.clientHeight; if (!W || !H) return;
+    let w = W, h = W / this.ar; if (h > H) { h = H; w = H * this.ar; }
+    w = Math.floor(w); h = Math.floor(h);
+    this.frame.style.width = w + 'px'; this.frame.style.height = h + 'px';
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2); this.k = w;
+    this.ink.width = Math.round(w * this.dpr); this.ink.height = Math.round(h * this.dpr);
+    this.draw();
+  }
+  schedule() { if (this._raf) return; this._raf = requestAnimationFrame(() => { this._raf = 0; this.draw(); }); }
+  draw() {
+    const c = this.ctx; c.setTransform(1, 0, 0, 1, 0, 0); c.clearRect(0, 0, this.ink.width, this.ink.height);
+    c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    for (const s of this.strokes) drawStroke(c, s, this.k);
+    for (const s of this.live.values()) drawStroke(c, s, this.k);
+    if (this.temps.length) {
+      const now = performance.now(); this.temps = this.temps.filter((s) => now - s.end < TEMP_HOLD + TEMP_FADE);
+      for (const s of this.temps) drawStroke(c, s, this.k, Math.min(1, 1 - (now - s.end - TEMP_HOLD) / TEMP_FADE));
+      if (this.temps.length) this.schedule();
+    }
+  }
+  laser(x, y, on) {
+    this.dot.style.display = on ? 'block' : 'none';
+    if (on) { this.dot.style.left = (x * 100) + '%'; this.dot.style.top = (y * this.ar * 100) + '%'; }
+  }
+  point(e) { const r = this.frame.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.width]; }
+}
+
+/* O que o público vê. Recebe as mesmas mensagens no preview do iPad e na TV. */
+class Viewer {
+  constructor(root) {
+    this.box = new SlideBox(root); this.i = -1; this.url = null;
+    this.black = mk('div', 'blackout', root);
+  }
+  handle(m) {
+    const b = this.box;
+    switch (m.t) {
+      case 'slide': {
+        const blob = m.img instanceof Blob ? m.img : new Blob([m.img], { type: 'image/jpeg' });
+        const url = URL.createObjectURL(blob); const old = this.url; this.url = url; this.i = m.i;
+        b.live.clear(); b.temps = []; b.strokes = m.strokes || []; b.setSlide(url, m.w, m.h);
+        if (old) setTimeout(() => URL.revokeObjectURL(old), 1500);
+        break;
+      }
+      case 'strokes': if (m.i === this.i) { b.live.clear(); b.strokes = m.strokes || []; b.schedule(); } break;
+      case 'live': {
+        if (m.i !== this.i) break;
+        let s = b.live.get(m.id);
+        if (!s) { if (!m.color) break; s = { tool: m.tool, color: m.color, w: m.w, pts: [], temp: !!m.temp }; b.live.set(m.id, s); }
+        for (const p of m.pts) s.pts.push(p); b.schedule(); break;
+      }
+      case 'tempend': { const s = b.live.get(m.id); if (s && m.i === this.i) { b.live.delete(m.id); s.end = performance.now(); b.temps.push(s); b.schedule(); } break; }
+      case 'laser': b.laser(m.x, m.y, m.on); break;
+      case 'black': b.root.classList.toggle('black', !!m.on); break;
+      default: break;
+    }
+  }
+}
+
+/* ================================================================
+   MODO TV / MONITOR
+================================================================ */
+function startAudience() {
+  document.title = 'Palco — Tela do público';
+  const aud = $('#audience'); aud.hidden = false;
+  const viewer = new Viewer($('#audRoot'));
+  const room = (params.get('room') || '').toUpperCase(); const via = params.get('via') || 'remote';
+  const msg = $('#audMsg');
+  const myId = uid();
+  const onMsg = (m) => { if (!m || !m.t) return; viewer.handle(m); if (m.t === 'slide') aud.classList.add('live'); };
+
+  aud.addEventListener('click', () => {
+    const el = document.documentElement; const rq = el.requestFullscreen || el.webkitRequestFullscreen;
+    if (rq && !document.fullscreenElement && !document.webkitFullscreenElement) { try { const p = rq.call(el); if (p && p.catch) p.catch(() => {}); } catch (e) { /* ignora */ } }
+  });
+  let idle; const hideCursor = () => { aud.style.cursor = 'default'; clearTimeout(idle); idle = setTimeout(() => { aud.style.cursor = 'none'; }, 2000); };
+  aud.addEventListener('mousemove', hideCursor);
+
+  if (!room) {
+    msg.textContent = 'Digite o código mostrado no iPad.'; $('#audForm').hidden = false; $('#audCode').focus();
+    $('#audForm').addEventListener('submit', (e) => { e.preventDefault(); const c = $('#audCode').value.trim().toUpperCase(); if (c) location.search = '?view=audience&room=' + encodeURIComponent(c); });
+    return;
+  }
+  msg.textContent = 'Aguardando o apresentador… (sala ' + room + ')';
+
+  if (via === 'local') {
+    const bc = new BroadcastChannel('palco-' + room);
+    bc.onmessage = (e) => onMsg(e.data);
+    const hello = () => bc.postMessage({ t: 'hello', id: myId, via: 'local' });
+    hello(); setInterval(() => bc.postMessage({ t: 'ping', id: myId }), 4000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) hello(); });
+    return;
+  }
+
+  // remoto (outro aparelho) via PeerJS
+  let peer = null, conn = null, pingT = null;
+  const retry = () => { clearInterval(pingT); setTimeout(connect, 3000); };
+  async function connect() {
+    try { if (peer) peer.destroy(); } catch (e) { /* ok */ }
+    try { await lib('vendor/peerjs.min.js'); } catch (e) { msg.textContent = 'Sem acesso ao serviço de conexão. Verifique a internet.'; return retry(); }
+    peer = new window.Peer(PEER_OPTS());
+    peer.on('open', () => {
+      msg.textContent = 'Procurando o apresentador… (sala ' + room + ')';
+      conn = peer.connect('palco-' + room, { reliable: true });
+      conn.on('open', () => {
+        msg.textContent = 'Conectado. Aguardando o primeiro slide…';
+        conn.send({ t: 'hello', id: myId, via: 'remote' });
+        clearInterval(pingT); pingT = setInterval(() => { try { conn.send({ t: 'ping', id: myId }); } catch (e) { /* cai no close */ } }, 4000);
+      });
+      conn.on('data', onMsg); conn.on('close', retry); conn.on('error', retry);
+    });
+    peer.on('error', (e) => { msg.textContent = e.type === 'peer-unavailable' ? 'Apresentador não encontrado. Tentando de novo… (sala ' + room + ')' : 'Reconectando…'; retry(); });
+    peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) { /* ok */ } });
+  }
+  connect();
+}
+
+/* ================================================================
+   MODO APRESENTADOR
+================================================================ */
+const S = {
+  doc: null, idx: 0, gen: 0,
+  ann: {}, hist: {}, redo: {}, notes: {}, notesDef: {},
+  tool: 'pen', color: '#ef4444', width: 0.0045,
+  black: false, freeze: false, showAnn: true, penSeen: false,
+  finger: store.get('palco-finger', 'auto'),
+  aud: null, pushTok: 0, key: '',
+  timer: { run: false, t0: 0, acc: 0 },
+};
+const COLORS = ['#ef4444', '#f59e0b', '#22c55e', '#38bdf8', '#ffffff', '#111111'];
+let stageBox, viewer, cache = new Map(), thumbs = [];
+
+/* ---------- carregamento de documentos ---------- */
+const isPdf = (f) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+const isPptx = (f) => /\.pptx$/i.test(f.name) || f.type === 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+function showLoad(msg, err) { const m = $('#loadMsg'); m.hidden = !msg; m.textContent = msg || ''; m.style.color = err ? 'var(--bad)' : 'var(--warn)'; }
+
+async function openPdf(file) {
+  await lib('vendor/pdf.min.js'); const L = window.pdfjsLib; L.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+  const pdf = await L.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  return {
+    name: file.name, key: `${file.name}|${file.size}|${pdf.numPages}`, count: pdf.numPages,
+    async render(i) {
+      const page = await pdf.getPage(i + 1); const v1 = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: Math.min(2000 / v1.width, 2200 / v1.height) });
+      const c = document.createElement('canvas'); c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+      await page.render({ canvasContext: g, viewport: vp }).promise; return c;
+    },
+    async notes() { return ''; },
+  };
+}
+async function openPptx(file) {
+  await lib('vendor/jszip.min.js');
+  const d = await window.PptxDoc.open(file, window.JSZip);
+  return { name: file.name, key: `${file.name}|${file.size}|${d.count}`, count: d.count, render: (i) => d.render(i, 2000), notes: (i) => d.notes(i), pptx: true };
+}
+async function openImages(files) {
+  files.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  return {
+    name: files.length === 1 ? files[0].name : `${files.length} imagens`, key: files.map((f) => f.name + f.size).join('|').slice(0, 200), count: files.length,
+    async render(i) {
+      const bmp = await createImageBitmap(files[i]); const s = Math.min(1, 2400 / bmp.width, 2200 / bmp.height);
+      const c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+      const g = c.getContext('2d'); g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height); return c;
+    },
+    async notes() { return ''; },
+  };
+}
+async function handleFiles(list) {
+  const files = Array.from(list || []); if (!files.length) return;
+  const pdf = files.find(isPdf), pp = files.find(isPptx), imgs = files.filter((f) => f.type.startsWith('image/'));
+  showLoad('Carregando…');
+  try {
+    let doc;
+    if (pdf) doc = await openPdf(pdf); else if (pp) doc = await openPptx(pp); else if (imgs.length) doc = await openImages(imgs);
+    else throw new Error('Formato não suportado. Use PDF, PPTX ou imagens (no Keynote: Arquivo ▸ Exportar para ▸ PDF).');
+    if (!doc.count) throw new Error('O arquivo não tem slides.');
+    showLoad('');
+    await startDoc(doc);
+    if (doc.pptx) toast('PPTX: fidelidade aproximada. Para o visual exato, exporte como PDF.', 5000);
+  } catch (e) { console.error(e); showLoad('Erro ao abrir: ' + (e.message || e), true); }
+}
+
+/* ---------- cache de slides renderizados ---------- */
+function ensure(i) { if (!cache.has(i)) cache.set(i, renderSlide(i)); return cache.get(i); }
+async function renderSlide(i) {
+  const gen = S.gen; const c = await S.doc.render(i);
+  const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
+  const t = document.createElement('canvas'); t.width = 240; t.height = Math.max(1, Math.round(240 * c.height / c.width));
+  t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+  const thumb = t.toDataURL('image/jpeg', 0.7);
+  const sl = { blob, url: URL.createObjectURL(blob), w: c.width, h: c.height, thumb, buf: null, async buffer() { if (!this.buf) this.buf = await blob.arrayBuffer(); return this.buf; } };
+  if (gen === S.gen && thumbs[i]) thumbs[i].querySelector('img').src = thumb;
+  return sl;
+}
+async function prerender(gen) {
+  for (let i = 0; i < S.doc.count && gen === S.gen; i++) { try { await ensure(i); } catch (e) { console.warn('render', i, e); } await sleep(10); }
+}
+
+/* ---------- persistência ---------- */
+let saveT;
+function persistNow() {
+  clearTimeout(saveT); saveT = 0;
+  if (!S.key) return;
+  const ann = {}; for (const k in S.ann) if (S.ann[k].length) ann[k] = S.ann[k].map((s) => ({ ...s, pts: s.pts.map((p) => [+p[0].toFixed(4), +p[1].toFixed(4)]) }));
+  store.set('palco:' + S.key, { ann, notes: S.notes });
+}
+function persist() { clearTimeout(saveT); saveT = setTimeout(persistNow, 600); }
+window.addEventListener('pagehide', () => { if (saveT) persistNow(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && saveT) persistNow(); });
+
+/* ---------- rede (BroadcastChannel + PeerJS) ---------- */
+const Net = {
+  room: store.get('palco-room', null) || newRoom(), bc: null, peer: null, conns: new Set(), displays: new Map(), peerState: 'off',
+  init() {
+    store.set('palco-room', this.room);
+    if (this.bc) this.bc.close();
+    this.bc = new BroadcastChannel('palco-' + this.room);
+    this.bc.onmessage = (e) => this.onMsg(e.data, null);
+  },
+  send(m) { try { this.bc.postMessage(m); } catch (e) { /* ok */ } for (const c of this.conns) if (c.open) { try { c.send(m); } catch (e) { /* ok */ } } },
+  onMsg(m, conn) {
+    if (!m || !m.t) return;
+    if (m.t === 'hello' || m.t === 'ping') {
+      const known = this.displays.has(m.id);
+      this.displays.set(m.id, { seen: Date.now(), via: m.via || 'remote' });
+      if (m.t === 'hello' || !known) sendFull(conn);
+      updateTv();
+    }
+  },
+  async startPeer() {
+    if (this.peer) return;
+    this.peerState = 'loading'; updatePeerUi();
+    try { await lib('vendor/peerjs.min.js'); } catch (e) { this.peerState = 'error'; updatePeerUi('Não foi possível carregar a biblioteca de conexão.'); return; }
+    const make = () => {
+      const p = new window.Peer('palco-' + this.room, PEER_OPTS()); this.peer = p;
+      p.on('open', () => { this.peerState = 'on'; updatePeerUi(); });
+      p.on('connection', (c) => {
+        c.on('open', () => { this.conns.add(c); sendFull(c); });
+        c.on('data', (m) => this.onMsg(m, c));
+        c.on('close', () => { this.conns.delete(c); }); c.on('error', () => { this.conns.delete(c); });
+      });
+      p.on('error', (e) => {
+        if (e.type === 'unavailable-id') { try { p.destroy(); } catch (x) { /* ok */ } this.room = newRoom(); this.init(); renderTvDlg(); make(); return; }
+        this.peerState = 'error'; updatePeerUi('Falha na conexão: ' + (e.type || e.message));
+      });
+      p.on('disconnected', () => { try { p.reconnect(); } catch (e) { /* ok */ } });
+    };
+    make();
+  },
+};
+function liveDisplays() { const now = Date.now(); for (const [k, v] of Net.displays) if (now - v.seen > 12000) Net.displays.delete(k); return Net.displays.size; }
+
+function visibleStrokes(i) { return S.showAnn ? (S.ann[i] || []) : []; }
+function emit(m) { if (S.freeze && m.t !== 'black') return; viewer.handle(m); Net.send(m); }
+async function pushSlide() {
+  if (S.freeze || !S.doc) return;
+  const tok = ++S.pushTok, i = S.idx; const sl = await ensure(i); if (tok !== S.pushTok) return;
+  S.aud = { i, sl };
+  const strokes = visibleStrokes(i);
+  viewer.handle({ t: 'slide', i, img: sl.blob, w: sl.w, h: sl.h, strokes });
+  const buf = await sl.buffer(); if (tok !== S.pushTok) return;
+  Net.send({ t: 'slide', i, img: buf, w: sl.w, h: sl.h, strokes });
+}
+async function sendFull(conn) {
+  if (!S.aud) { const m = { t: 'black', on: S.black }; if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else Net.send(m); return; }
+  const { i, sl } = S.aud; const buf = await sl.buffer();
+  const msgs = [{ t: 'slide', i, img: buf, w: sl.w, h: sl.h, strokes: visibleStrokes(i) }, { t: 'black', on: S.black }];
+  for (const m of msgs) { if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else { try { Net.bc.postMessage(m); } catch (e) { /* ok */ } } }
+}
+
+/* ---------- iniciar documento ---------- */
+async function startDoc(doc) {
+  S.gen++; cache.forEach((p) => p.then((s) => URL.revokeObjectURL(s.url)).catch(() => {})); cache = new Map();
+  Object.assign(S, { doc, idx: 0, ann: {}, hist: {}, redo: {}, notes: {}, notesDef: {}, aud: null, freeze: false, black: false, key: doc.key });
+  const saved = store.get('palco:' + doc.key, null); if (saved) { S.ann = saved.ann || {}; S.notes = saved.notes || {}; }
+  $('#docName').textContent = doc.name; $('#welcome').hidden = true; $('#console').hidden = false;
+  $('#btnFreeze').classList.remove('on'); $('#btnBlack').classList.remove('on'); viewer.box.root.classList.remove('black', 'frozen');
+  const strip = $('#strip'); strip.innerHTML = ''; thumbs = [];
+  for (let i = 0; i < doc.count; i++) {
+    const b = mk('button', 'th', strip); mk('img', '', b).alt = ''; mk('b', '', b).textContent = i + 1; b.onclick = () => go(i); thumbs.push(b);
+  }
+  S.timer = { run: false, t0: 0, acc: 0 }; updateTimer();
+  await go(0, true); prerender(S.gen);
+  Net.send({ t: 'black', on: false });
+}
+
+/* ---------- navegação ---------- */
+async function go(n, force) {
+  if (!S.doc) return; n = clamp(n, 0, S.doc.count - 1); if (n === S.idx && !force) return;
+  S.idx = n; const i = n;
+  stageBox.laser(0, 0, false);
+  if (!S.ann[i]) S.ann[i] = [];
+  stageBox.strokes = S.ann[i]; stageBox.live.clear(); stageBox.temps = [];
+  updateNav();
+  const sl = await ensure(i); if (S.idx !== i) return;
+  stageBox.setSlide(sl.url, sl.w, sl.h);
+  pushSlide();
+  if (i + 1 < S.doc.count) ensure(i + 1).then((nx) => { if (S.idx === i) $('#nextImg').src = nx.url; }); else $('#nextImg').removeAttribute('src');
+  if (i + 1 < S.doc.count) ensure(i + 1); if (i > 0) ensure(i - 1);
+  if (S.notesDef[i] === undefined) { S.notesDef[i] = ''; Promise.resolve(S.doc.notes(i)).then((t) => { S.notesDef[i] = t || ''; if (S.idx === i) loadNotes(); }).catch(() => {}); }
+  loadNotes();
+}
+function loadNotes() { const t = S.notes[S.idx] !== undefined ? S.notes[S.idx] : (S.notesDef[S.idx] || ''); const n = $('#notes'); if (document.activeElement !== n) n.value = t; }
+function updateNav() {
+  const c = S.doc.count; $('#counter').textContent = `${S.idx + 1} / ${c}`; $('#cbCount').textContent = `${S.idx + 1}/${c}`;
+  $('#btnPrev').disabled = S.idx === 0; $('#btnNext').disabled = S.idx === c - 1;
+  thumbs.forEach((b, i) => { b.classList.toggle('on', i === S.idx); b.classList.toggle('ann', !!(S.ann[i] && S.ann[i].length)); });
+  const cur = thumbs[S.idx]; const strip = $('#strip');
+  if (cur) strip.scrollTo({ left: cur.offsetLeft - strip.clientWidth / 2 + cur.clientWidth / 2, behavior: 'smooth' });
+  $('#btnUndo').disabled = !(S.hist[S.idx] && S.hist[S.idx].length); $('#btnRedo').disabled = !(S.redo[S.idx] && S.redo[S.idx].length);
+  updateTv();
+}
+
+/* ---------- anotações ---------- */
+function snapshot() { const i = S.idx; (S.hist[i] = S.hist[i] || []).push((S.ann[i] || []).slice()); if (S.hist[i].length > 60) S.hist[i].shift(); S.redo[i] = []; }
+function commitStrokes() {
+  const i = S.idx; stageBox.strokes = S.ann[i]; stageBox.schedule();
+  emit({ t: 'strokes', i, strokes: visibleStrokes(i) });
+  persist(); updateNav();
+}
+function undo() { const i = S.idx, h = S.hist[i]; if (!h || !h.length) return; (S.redo[i] = S.redo[i] || []).push((S.ann[i] || []).slice()); S.ann[i] = h.pop(); commitStrokes(); }
+function redo() { const i = S.idx, r = S.redo[i]; if (!r || !r.length) return; (S.hist[i] = S.hist[i] || []).push((S.ann[i] || []).slice()); S.ann[i] = r.pop(); commitStrokes(); }
+function clearSlide() { const i = S.idx; if (!(S.ann[i] || []).length) return; snapshot(); S.ann[i] = []; commitStrokes(); toast('Anotações do slide apagadas — toque em desfazer para voltar.'); }
+
+function segDist(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy; let t = l2 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0; t = clamp(t, 0, 1);
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+function eraseAt(x, y) {
+  const i = S.idx, r = 0.016; const list = S.ann[i] || []; let hit = false;
+  const keep = list.filter((s) => {
+    const p = s.pts, tol = r + s.w / 2; let h = false;
+    if (p.length === 1) h = Math.hypot(x - p[0][0], y - p[0][1]) < tol;
+    else for (let k = 0; k < p.length - 1 && !h; k++) h = segDist(x, y, p[k][0], p[k][1], p[k + 1][0], p[k + 1][1]) < tol;
+    if (h) hit = true; return !h;
+  });
+  if (hit) { S.ann[i] = keep; stageBox.strokes = keep; stageBox.schedule(); return true; }
+  return false;
+}
+
+function setupPointer() {
+  const el = stageBox.root; let cur = null, swipe = null, flushT = 0, eraseSend = 0;
+  const fingerDraws = () => S.finger === 'draw' || (S.finger === 'auto' && !S.penSeen);
+  const flush = () => {
+    flushT = 0; if (!cur || !cur.stroke || !cur.pending.length) return;
+    const m = { t: 'live', i: S.idx, id: cur.sid, pts: cur.pending }; if (!cur.sent) { Object.assign(m, { tool: cur.stroke.tool, color: cur.stroke.color, w: cur.stroke.w, temp: !!cur.stroke.temp }); cur.sent = true; }
+    cur.pending = []; if (S.showAnn || cur.stroke.temp) emit(m);
+  };
+  const laserSend = (p, on) => { stageBox.laser(p[0], p[1], on); emit({ t: 'laser', x: p[0], y: p[1], on }); };
+
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'pen') S.penSeen = true;
+    if (cur) return;
+    if (e.pointerType === 'touch' && !fingerDraws()) { swipe = { x: e.clientX, y: e.clientY, id: e.pointerId }; return; }
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault(); try { el.setPointerCapture(e.pointerId); } catch (x) { /* ponteiro sintético */ }
+    const p = stageBox.point(e), tool = S.tool;
+    if (tool === 'laser') { cur = { pointer: e.pointerId, laser: true }; laserSend(p, true); return; }
+    if (tool === 'eraser') { snapshot(); cur = { pointer: e.pointerId, erase: true, changed: false }; if (eraseAt(p[0], p[1])) cur.changed = true; return; }
+    const temp = tool === 'sketch'; if (!temp) snapshot();
+    const stroke = { tool: temp ? 'pen' : tool, temp, color: S.color, w: S.width * (tool === 'hl' ? 5 : temp ? 1.4 : 1), pts: [p] };
+    cur = { pointer: e.pointerId, stroke, sid: uid(), pending: [p], sent: false };
+    stageBox.live.set('me', stroke); stageBox.schedule();
+    if (!flushT) flushT = setTimeout(flush, 30);
+  }, { passive: false });
+
+  el.addEventListener('pointermove', (e) => {
+    if (swipe && e.pointerId === swipe.id) return;
+    if (S.tool === 'laser' && e.pointerType !== 'touch' && !cur) { const p = stageBox.point(e); if (p[0] >= 0 && p[0] <= 1 && p[1] >= 0 && p[1] <= 1 / stageBox.ar) laserSend(p, true); return; }
+    if (!cur || cur.pointer !== e.pointerId) return;
+    e.preventDefault();
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e]; const list = evs.length ? evs : [e];
+    for (const ev of list) {
+      const p = stageBox.point(ev);
+      if (cur.laser) { laserSend(p, true); continue; }
+      if (cur.erase) { if (eraseAt(p[0], p[1])) { cur.changed = true; const now = performance.now(); if (now - eraseSend > 60) { eraseSend = now; emit({ t: 'strokes', i: S.idx, strokes: visibleStrokes(S.idx) }); } } continue; }
+      const last = cur.stroke.pts[cur.stroke.pts.length - 1];
+      if (Math.hypot(p[0] - last[0], p[1] - last[1]) < 0.0007) continue;
+      cur.stroke.pts.push(p); cur.pending.push(p);
+    }
+    if (cur.stroke) { stageBox.schedule(); if (!flushT) flushT = setTimeout(flush, 30); }
+  }, { passive: false });
+
+  const end = (e) => {
+    if (swipe && e.pointerId === swipe.id) {
+      const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y; swipe = null;
+      if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.6) go(S.idx + (dx < 0 ? 1 : -1));
+      return;
+    }
+    if (!cur || cur.pointer !== e.pointerId) return;
+    const c = cur; cur = null;
+    if (c.laser) { laserSend([0, 0], false); return; }
+    if (c.erase) { if (c.changed) commitStrokes(); else S.hist[S.idx].pop(); return; }
+    cur = c; clearTimeout(flushT); flush(); cur = null;
+    stageBox.live.delete('me');
+    if (c.stroke.temp) { c.stroke.end = performance.now(); stageBox.temps.push(c.stroke); emit({ t: 'tempend', i: S.idx, id: c.sid }); stageBox.schedule(); return; }
+    (S.ann[S.idx] = S.ann[S.idx] || []).push(c.stroke);
+    stageBox.strokes = S.ann[S.idx]; commitStrokes();
+  };
+  el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
+  el.addEventListener('pointerleave', (e) => { if (S.tool === 'laser' && !cur && e.pointerType !== 'touch') laserSend([0, 0], false); });
+  el.addEventListener('contextmenu', (e) => e.preventDefault());
+  el.addEventListener('gesturestart', (e) => e.preventDefault());
+}
+
+/* ---------- controles de TV ---------- */
+function setBlack(on) { S.black = on; $('#btnBlack').classList.toggle('on', on); emit({ t: 'black', on }); updateTv(); }
+function setFreeze(on) {
+  S.freeze = on; $('#btnFreeze').classList.toggle('on', on); viewer.box.root.classList.toggle('frozen', on);
+  if (!on) { pushSlide(); } updateTv();
+  toast(on ? 'TV congelada neste slide. Navegue à vontade — o público não vê.' : 'TV acompanhando de novo.');
+}
+function setShowAnn(on) {
+  S.showAnn = on; $('#btnAnnTv').classList.toggle('on', on);
+  if (S.aud) emit({ t: 'strokes', i: S.aud.i, strokes: visibleStrokes(S.aud.i) });
+  toast(on ? 'Suas anotações aparecem na TV.' : 'Anotações ocultas na TV (só você vê).');
+}
+function updateTv() {
+  const n = liveDisplays(); const b = $('#tvBadge');
+  let cls = 'badge', txt;
+  if (S.freeze) { cls += ' warn'; txt = 'congelado'; } else if (S.black) { cls += ' warn'; txt = 'tela preta'; }
+  else if (n > 0) { cls += ' ok'; txt = `${n} tela${n > 1 ? 's' : ''} conectada${n > 1 ? 's' : ''}`; }
+  else { cls += ' off'; txt = 'sem TV conectada'; }
+  b.className = cls; b.textContent = txt; $('#tvLabel').textContent = n > 0 ? `TV · ${n}` : 'TV';
+  const di = $('#dispInfo'); if (di) di.textContent = n > 0 ? `${n} tela(s) recebendo o slide agora.` : 'Nenhuma tela conectada ainda.';
+}
+function renderTvDlg() {
+  const base = location.origin + location.pathname.replace(/index\.html$/, '');
+  $('#tvUrl').textContent = location.protocol === 'file:' ? '(hospede o app em https para usar este modo)' : base + '?view=audience';
+  $('#tvCode').textContent = Net.room; updatePeerUi();
+}
+function updatePeerUi(err) {
+  const st = Net.peerState, p = $('#peerState'), b = $('#enablePeer');
+  b.disabled = st === 'loading' || st === 'on';
+  b.textContent = st === 'on' ? 'Conexão ativa ✓' : st === 'loading' ? 'Conectando…' : 'Ativar conexão';
+  if (err) p.textContent = err; else if (st === 'on') p.textContent = 'Pronto. No outro aparelho, abra o endereço e digite o código acima.';
+}
+async function openTvWindow() {
+  const url = `${location.origin}${location.pathname}?view=audience&via=local&room=${Net.room}`;
+  let feat = 'popup,width=1280,height=720';
+  try {
+    if (window.getScreenDetails) {
+      const sd = await window.getScreenDetails(); const ext = sd.screens.find((s) => s !== sd.currentScreen);
+      if (ext) feat = `popup,left=${ext.availLeft},top=${ext.availTop},width=${ext.availWidth},height=${ext.availHeight}`;
+    }
+  } catch (e) { /* sem permissão: abre janela comum */ }
+  const w = window.open(url, 'palco-tv', feat);
+  if (!w) toast('O navegador bloqueou a janela. Permita pop-ups para este site.', 5000); else toast('Janela da TV aberta. Arraste-a para a tela externa e toque nela para tela cheia.', 5000);
+}
+
+/* ---------- salvar / abrir projeto (anotações + notas) ---------- */
+function saveProject() {
+  if (!S.doc) return; persistNow();
+  const ann = {}; for (const k in S.ann) if (S.ann[k].length) ann[k] = S.ann[k];
+  const data = { app: 'palco', v: 1, name: S.doc.name, pages: S.doc.count, ann, notes: S.notes };
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+  a.download = S.doc.name.replace(/\.[^.]+$/, '') + '.palco.json'; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  toast('Projeto salvo: anotações, rabiscos e notas de todos os slides.');
+}
+async function loadProject(file) {
+  try {
+    const d = JSON.parse(await file.text()); if (d.app !== 'palco') throw new Error('Arquivo não é um projeto do Palco.');
+    if (!S.doc) throw new Error('Abra primeiro o PDF/PPTX correspondente.');
+    S.ann = d.ann || {}; S.notes = d.notes || {}; S.hist = {}; S.redo = {}; if (!S.ann[S.idx]) S.ann[S.idx] = [];
+    stageBox.strokes = S.ann[S.idx]; stageBox.schedule(); loadNotes(); persist(); updateNav();
+    if (S.aud) emit({ t: 'strokes', i: S.aud.i, strokes: visibleStrokes(S.aud.i) });
+    toast('Projeto carregado' + (d.pages && d.pages !== S.doc.count ? ' (atenção: o número de slides é diferente).' : '.'));
+  } catch (e) { toast(e.message || 'Não foi possível abrir o projeto.', 5000); }
+}
+
+/* ---------- exportar PDF anotado ---------- */
+function wrapLines(g, text, maxW) {
+  const out = [];
+  for (const para of String(text).split('\n')) {
+    let line = '';
+    for (const w of para.split(/\s+/)) { const t = line ? line + ' ' + w : w; if (g.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t; }
+    out.push(line);
+  }
+  return out;
+}
+async function exportPdf(withNotes) {
+  if (!S.doc) return; const n = S.doc.count; const enc = new TextEncoder(); const parts = []; const offs = []; let pos = 0;
+  const push = (u) => { parts.push(u); pos += u.length; }; const str = (s) => push(enc.encode(s));
+  str('%PDF-1.4\n'); const objs = 2 + n * 3; const mark = (id) => { offs[id] = pos; };
+  mark(1); str('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+  const kidsRef = Array.from({ length: n }, (_, i) => `${3 + i * 3} 0 R`).join(' ');
+  mark(2); str(`2 0 obj\n<< /Type /Pages /Kids [${kidsRef}] /Count ${n} >>\nendobj\n`);
+  for (let i = 0; i < n; i++) {
+    toast(`Exportando ${i + 1}/${n}…`, 60000);
+    const sl = await ensure(i); const bmp = await createImageBitmap(sl.blob);
+    let note = ''; if (withNotes) { note = S.notes[i] !== undefined ? S.notes[i] : (S.notesDef[i] || await Promise.resolve(S.doc.notes(i)).catch(() => '') || ''); }
+    let panel = 0, lines = [], fpx = Math.round(sl.w / 46);
+    if (note.trim()) { const m = document.createElement('canvas').getContext('2d'); m.font = `${fpx}px sans-serif`; lines = wrapLines(m, note, sl.w - fpx * 2); panel = Math.round(lines.length * fpx * 1.35 + fpx * 2.2); }
+    const c = document.createElement('canvas'); c.width = sl.w; c.height = sl.h + panel; const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0);
+    for (const s of S.ann[i] || []) drawStroke(g, s, c.width);
+    if (panel) { g.fillStyle = '#f3f4f6'; g.fillRect(0, sl.h, c.width, panel); g.fillStyle = '#111'; g.font = `${fpx}px sans-serif`; g.textBaseline = 'top'; lines.forEach((l, k) => g.fillText(l, fpx, sl.h + fpx * 1.1 + k * fpx * 1.35)); }
+    const jpg = new Uint8Array(await (await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9))).arrayBuffer());
+    const pw = 720, ph = +(720 * c.height / c.width).toFixed(2); const pid = 3 + i * 3, cid = pid + 1, iid = pid + 2;
+    mark(pid); str(`${pid} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Im0 ${iid} 0 R >> >> /Contents ${cid} 0 R >>\nendobj\n`);
+    const cs = `q ${pw} 0 0 ${ph} 0 0 cm /Im0 Do Q`;
+    mark(cid); str(`${cid} 0 obj\n<< /Length ${cs.length} >>\nstream\n${cs}\nendstream\nendobj\n`);
+    mark(iid); str(`${iid} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${c.width} /Height ${c.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpg.length} >>\nstream\n`); push(jpg); str('\nendstream\nendobj\n');
+    await sleep(0);
+  }
+  const xref = pos; let x = `xref\n0 ${objs + 1}\n0000000000 65535 f \n`;
+  for (let id = 1; id <= objs; id++) x += String(offs[id]).padStart(10, '0') + ' 00000 n \n';
+  x += `trailer\n<< /Size ${objs + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`; str(x);
+  const blob = new Blob(parts, { type: 'application/pdf' }); const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = S.doc.name.replace(/\.[^.]+$/, '') + (withNotes ? '-anotado-com-notas.pdf' : '-anotado.pdf'); document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000); toast('PDF anotado gerado.');
+}
+
+/* ---------- interface ---------- */
+function setTool(t) {
+  S.tool = t; $$('.tool').forEach((b) => b.classList.toggle('on', b.dataset.tool === t));
+  const hints = { sketch: 'Rabisco — aparece na TV e some sozinho', pen: 'Caneta — fica salva no slide', hl: 'Marca-texto', eraser: 'Borracha — passe sobre o traço', laser: 'Laser — a TV mostra o ponteiro' };
+  const h = $('#stageHint'); h.textContent = hints[t]; h.classList.add('show'); clearTimeout(h._t); h._t = setTimeout(() => h.classList.remove('show'), 1600);
+  if (t !== 'laser') { stageBox.laser(0, 0, false); emit({ t: 'laser', x: 0, y: 0, on: false }); }
+}
+function updateFingerLabel() { $('#fingerLabel').textContent = 'Dedo: ' + ({ auto: 'automático (desenha até detectar a caneta)', draw: 'sempre desenha', nav: 'só passa slides (arrastar)' })[S.finger]; }
+function updateTimer() {
+  const t = S.timer; const el = t.acc + (t.run ? (Date.now() - t.t0) / 1000 : 0); $('#elapsed').textContent = fmt(el);
+  $('#clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+function setClean(on) {
+  document.body.classList.toggle('clean', on); $('#cleanBar').hidden = !on;
+  if (on) { $('#dlg').hidden = true; $('#menu').hidden = true; toast('Modo limpo: a TV espelhada mostra só o slide. Os botões ficam no canto.', 4500); }
+  requestAnimationFrame(() => { stageBox.layout(); });
+}
+function buildUi() {
+  stageBox = new SlideBox($('#stage')); viewer = new Viewer($('#tvPrev'));
+  const colors = $('#colors'); COLORS.forEach((c, i) => { const b = mk('button', 'sw' + (i === 0 ? ' on' : ''), colors); b.style.background = c; b.dataset.c = c; b.setAttribute('aria-label', 'Cor ' + c); });
+  colors.addEventListener('click', (e) => { const b = e.target.closest('.sw'); if (!b) return; S.color = b.dataset.c; $$('.sw').forEach((x) => x.classList.toggle('on', x === b)); if (S.tool === 'eraser' || S.tool === 'laser') setTool('pen'); });
+  $('#widths').addEventListener('click', (e) => { const b = e.target.closest('.wbtn'); if (!b) return; S.width = +b.dataset.w; $$('.wbtn').forEach((x) => x.classList.toggle('on', x === b)); });
+  $$('.tool').forEach((b) => b.addEventListener('click', () => setTool(b.dataset.tool)));
+  $('#btnUndo').onclick = undo; $('#btnRedo').onclick = redo; $('#btnClear').onclick = clearSlide; $('#cbUndo').onclick = undo;
+  $('#btnPrev').onclick = () => go(S.idx - 1); $('#btnNext').onclick = () => go(S.idx + 1); $('#cbPrev').onclick = () => go(S.idx - 1); $('#cbNext').onclick = () => go(S.idx + 1);
+  $('#btnBlack').onclick = () => setBlack(!S.black); $('#btnFreeze').onclick = () => setFreeze(!S.freeze); $('#btnAnnTv').onclick = () => setShowAnn(!S.showAnn);
+  $('#projIn').onchange = (e) => { if (e.target.files[0]) loadProject(e.target.files[0]); e.target.value = ''; };
+  $('#btnOpen').onclick = () => $('#fileIn').click(); $('#fileIn').onchange = (e) => { handleFiles(e.target.files); e.target.value = ''; };
+  $('#btnTv').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; };
+  $('#helpBtn0').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; };
+  $('#dlgX').onclick = () => { $('#dlg').hidden = true; }; $('#dlg').addEventListener('click', (e) => { if (e.target.id === 'dlg') $('#dlg').hidden = true; });
+  $('#openTv').onclick = openTvWindow; $('#enablePeer').onclick = () => Net.startPeer(); $('#goClean').onclick = () => setClean(true); $('#cbExit').onclick = () => setClean(false);
+  $('#btnMenu').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
+  document.addEventListener('click', (e) => { if (!e.target.closest('#menu')) $('#menu').hidden = true; });
+  $('#menu').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return; const a = b.dataset.act; $('#menu').hidden = true;
+    if (a === 'export') exportPdf(false);
+    else if (a === 'exportnotes') exportPdf(true);
+    else if (a === 'save') saveProject();
+    else if (a === 'load') $('#projIn').click();
+    else if (a === 'clearslide') clearSlide();
+    else if (a === 'clean') setClean(true);
+    else if (a === 'help') { renderTvDlg(); $('#dlg').hidden = false; }
+    else if (a === 'finger') { S.finger = ({ auto: 'draw', draw: 'nav', nav: 'auto' })[S.finger]; store.set('palco-finger', S.finger); updateFingerLabel(); }
+    else if (a === 'clearall') { if (confirm('Apagar as anotações de TODOS os slides?')) { S.ann = {}; S.hist = {}; S.redo = {}; if (S.doc) { S.ann[S.idx] = []; stageBox.strokes = S.ann[S.idx]; stageBox.schedule(); if (S.aud) emit({ t: 'strokes', i: S.aud.i, strokes: [] }); } persist(); updateNav(); } }
+  });
+  updateFingerLabel();
+  let nsz = store.get('palco-nsz', 16); const applyN = () => { document.documentElement.style.setProperty('--nsz', nsz + 'px'); store.set('palco-nsz', nsz); }; applyN();
+  $('#notesPlus').onclick = () => { nsz = Math.min(40, nsz + 2); applyN(); }; $('#notesMinus').onclick = () => { nsz = Math.max(11, nsz - 2); applyN(); };
+  $('#notes').addEventListener('input', (e) => { S.notes[S.idx] = e.target.value; persist(); });
+  $('#tPlay').onclick = () => { const t = S.timer; if (t.run) { t.acc += (Date.now() - t.t0) / 1000; t.run = false; } else { t.t0 = Date.now(); t.run = true; } updateTimer(); };
+  $('#tReset').onclick = () => { S.timer = { run: false, t0: 0, acc: 0 }; updateTimer(); };
+  setInterval(updateTimer, 500); setInterval(updateTv, 2500); updateTimer();
+
+  // arrastar e soltar
+  const dz = $('#dropzone');
+  ['dragenter', 'dragover'].forEach((ev) => window.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('drag'); }));
+  ['dragleave', 'drop'].forEach((ev) => window.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('drag'); }));
+  window.addEventListener('drop', (e) => { if (e.dataTransfer && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files); });
+  $('#fileIn').addEventListener('change', (e) => { if (e.target.files && e.target.files.length) { handleFiles(e.target.files); e.target.value = ''; } });
+
+  // teclado (inclui controles remotos "clicker" que enviam PageUp/PageDown)
+  window.addEventListener('keydown', (e) => {
+    if (!S.doc || e.target.matches('textarea,input')) return;
+    const k = e.key;
+    if (['ArrowRight', 'PageDown', ' ', 'Enter', 'ArrowDown'].includes(k)) { e.preventDefault(); go(S.idx + 1); }
+    else if (['ArrowLeft', 'PageUp', 'Backspace', 'ArrowUp'].includes(k)) { e.preventDefault(); go(S.idx - 1); }
+    else if (k === 'Home') go(0); else if (k === 'End') go(S.doc.count - 1);
+    else if (k === 'b' || k === 'B' || k === '.') setBlack(!S.black);
+    else if (k === 'f' || k === 'F') setFreeze(!S.freeze);
+    else if (k === 'p' || k === 'P') setTool('pen'); else if (k === 'h' || k === 'H') setTool('hl'); else if (k === 'e' || k === 'E') setTool('eraser'); else if (k === 'l' || k === 'L') setTool('laser'); else if (k === 's' || k === 'S') setTool('sketch');
+    else if (k === 'Escape') { setClean(false); $('#dlg').hidden = true; }
+    else if ((e.metaKey || e.ctrlKey) && k.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+  });
+  setupPointer();
+}
+
+/* ================================================================
+   Boot
+================================================================ */
+if (IS_AUD) {
+  document.addEventListener('DOMContentLoaded', startAudience);
+  if (document.readyState !== 'loading') startAudience();
+} else {
+  const boot = () => { $('#presenter').hidden = false; Net.init(); buildUi(); renderTvDlg(); updateTv();
+    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+    window.__palco = { S, go, handleFiles, Net, setTool, ensure }; };
+  document.addEventListener('DOMContentLoaded', boot);
+  if (document.readyState !== 'loading') boot();
+}
+})();
