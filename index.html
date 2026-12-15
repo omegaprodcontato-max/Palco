@@ -139,6 +139,7 @@
   <button data-act="clean"><svg><use href="#i-full"/></svg>Modo limpo (para espelhar a tela do iPad)</button>
   <button data-act="finger"><svg><use href="#i-hand"/></svg><span id="fingerLabel">Dedo: automático</span></button>
   <button data-act="clearall"><svg><use href="#i-trash"/></svg>Apagar todas as anotações</button>
+  <button data-act="keys"><svg><use href="#i-help"/></svg>Atalhos de teclado (?)</button>
   <button data-act="help"><svg><use href="#i-help"/></svg>Ajuda e conexão</button>
 </div>
 
@@ -179,6 +180,19 @@
 </div>
 
 <input id="projIn" type="file" accept=".json,application/json" hidden>
+<div id="keys" class="modal" hidden>
+  <div class="mbox">
+    <button class="x" id="keysX" aria-label="Fechar"><svg><use href="#i-x"/></svg></button>
+    <h2>Atalhos de teclado</h2>
+    <div class="kgrid">
+      <div><h3>Navegar</h3><p><kbd>→</kbd> <kbd>↓</kbd> <kbd>Espaço</kbd> <kbd>PageDown</kbd> <kbd>N</kbd> próximo</p><p><kbd>←</kbd> <kbd>↑</kbd> <kbd>Backspace</kbd> <kbd>PageUp</kbd> anterior</p><p><kbd>Home</kbd> <kbd>End</kbd> primeiro / último</p><p><kbd>12</kbd> + <kbd>Enter</kbd> ir ao slide 12</p></div>
+      <div><h3>Tela da TV</h3><p><kbd>B</kbd> ou <kbd>.</kbd> tela preta</p><p><kbd>F</kbd> congelar a TV</p><p><kbd>A</kbd> mostrar/ocultar anotações na TV</p><p><kbd>M</kbd> modo limpo (espelhamento)</p><p><kbd>Shift</kbd>+<kbd>F</kbd> tela cheia</p><p><kbd>Esc</kbd> fechar / sair do modo limpo</p></div>
+      <div><h3>Desenhar</h3><p><kbd>S</kbd> rabisco temporário</p><p><kbd>P</kbd> caneta · <kbd>H</kbd> marca-texto</p><p><kbd>E</kbd> borracha · <kbd>L</kbd> laser</p><p><kbd>[</kbd> <kbd>]</kbd> trocar cor · <kbd>-</kbd> <kbd>=</kbd> espessura</p><p><kbd>Z</kbd> desfazer · <kbd>Y</kbd> refazer · <kbd>C</kbd> limpar slide</p></div>
+      <div><h3>Arquivo e tempo</h3><p><kbd>Ctrl/⌘</kbd>+<kbd>O</kbd> abrir arquivo</p><p><kbd>Ctrl/⌘</kbd>+<kbd>S</kbd> salvar projeto</p><p><kbd>Ctrl/⌘</kbd>+<kbd>E</kbd> exportar PDF (<kbd>Shift</kbd> = com notas)</p><p><kbd>T</kbd> iniciar/pausar cronômetro · <kbd>R</kbd> zerar</p><p><kbd>?</kbd> esta ajuda</p></div>
+    </div>
+    <p class="hint">Com a janela da TV em foco, setas e demais teclas também controlam a apresentação (<kbd>F</kbd> = tela cheia nela).</p>
+  </div>
+</div>
 <div id="toast" hidden></div>
 
 <!-- ícones -->
