@@ -139,6 +139,7 @@
   <button data-act="clean"><svg><use href="#i-full"/></svg>Modo limpo (para espelhar a tela do iPad)</button>
   <button data-act="finger"><svg><use href="#i-hand"/></svg><span id="fingerLabel">Dedo: automático</span></button>
   <button data-act="clearall"><svg><use href="#i-trash"/></svg>Apagar todas as anotações</button>
+  <button data-act="tvopts"><svg><use href="#i-monitor"/></svg>Opções da TV (código, outro aparelho, espelhar)</button>
   <button data-act="keys"><svg><use href="#i-help"/></svg>Atalhos de teclado (?)</button>
   <button data-act="help"><svg><use href="#i-help"/></svg>Ajuda e conexão</button>
 </div>
@@ -151,15 +152,10 @@
     <div class="ways">
       <div class="way">
         <h3>A · Segunda tela (cabo ou AirPlay estendido)</h3>
-        <p>O Safari do iPad não deixa o site escolher a tela externa. Abra a tela da TV em <b>outra janela do Safari</b> e arraste até o monitor.</p>
-        <div class="row"><a class="btn primary" id="tvLink" target="_blank" rel="noopener">Abrir tela da TV</a><button class="btn" id="copyTv">Copiar endereço</button></div>
-        <ol class="steps ipad">
-          <li>Toque e <b>segure</b> “Abrir tela da TV” ▸ <b>Abrir em Nova Janela</b>.</li>
-          <li>Arraste essa janela até a tela externa.</li>
-          <li>Toque nela uma vez para tela cheia.</li>
-        </ol>
-        <p class="hint ipad">Usando o app da Tela de Início? Toque em “Copiar endereço” e cole numa janela do Safari.</p>
-        <p class="hint desk">Em Mac/PC a janela abre sozinha; arraste para a tela externa se preciso.</p>
+        <p>Abre a tela da TV em uma <b>janela separada</b>. Arraste-a para o monitor e toque nela uma vez para tela cheia.</p>
+        <div class="row"><a class="btn primary" id="tvLink" target="_blank" rel="noopener">Abrir janela da TV</a><button class="btn" id="copyTv">Copiar endereço</button></div>
+        <p class="hint">Se não abrir (pop-up bloqueado) ou se preferir abrir você mesmo no Safari, use este endereço:</p>
+        <div class="url" id="tvUrlA"></div>
       </div>
       <div class="way">
         <h3>B · Outro aparelho na TV</h3>

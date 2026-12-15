@@ -502,7 +502,7 @@ function updateTv() {
 function renderTvDlg() {
   const base = location.origin + location.pathname.replace(/index\.html$/, '');
   $('#tvUrl').textContent = location.protocol === 'file:' ? '(hospede o app em https para usar este modo)' : base + '?view=audience';
-  $('#tvCode').textContent = Net.room; $('#tvLink').href = tvUrl(); updatePeerUi();
+  $('#tvCode').textContent = Net.room; $('#tvLink').href = tvUrl(); $('#tvUrlA').textContent = tvUrl(); updatePeerUi();
 }
 function updatePeerUi(err) {
   const st = Net.peerState, p = $('#peerState'), b = $('#enablePeer');
@@ -512,23 +512,28 @@ function updatePeerUi(err) {
 }
 const IS_IPAD = /iPad|iPhone/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const IS_STANDALONE = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
-const tvUrl = () => `${location.origin}${location.pathname}?view=audience&via=auto&room=${Net.room}`;
+const tvUrl = () => new URL('./?view=audience&via=auto&room=' + Net.room, location.href.split(/[?#]/)[0]).href;
 async function copyTvUrl() {
-  try { await navigator.clipboard.writeText(tvUrl()); toast('Endereço da TV copiado. Cole em uma janela do Safari na tela externa.', 5000); }
-  catch (e) { toast('Toque e segure o endereço para copiar.', 4000); }
+  const url = tvUrl(); let ok = false;
+  try { await navigator.clipboard.writeText(url); ok = true; } catch (e) { /* tenta o método antigo */ }
+  if (!ok) { // iOS: seleciona o texto visível e copia
+    const box = $('#tvUrlA'); try { const r = document.createRange(); r.selectNodeContents(box); const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  }
+  toast(ok ? 'Endereço copiado: ' + url : 'Não consegui copiar sozinho. Toque e segure o endereço mostrado e escolha Copiar.', 6000);
 }
 async function openTvWindow() {
   Net.startPeer(); // permite a TV conectar mesmo se a janela abrir em outro contexto do Safari
   const url = tvUrl();
-  let feat = 'popup,width=1280,height=720';
+  let feat = IS_IPAD ? undefined : 'popup,width=1280,height=720';
   try {
-    if (window.getScreenDetails) {
+    if (!IS_IPAD && window.getScreenDetails) {
       const sd = await window.getScreenDetails(); const ext = sd.screens.find((s) => s !== sd.currentScreen);
       if (ext) feat = `popup,left=${ext.availLeft},top=${ext.availTop},width=${ext.availWidth},height=${ext.availHeight}`;
     }
   } catch (e) { /* sem permissão: abre janela comum */ }
-  const w = window.open(url, 'palco-tv', feat);
-  if (!w) toast('O navegador bloqueou a janela. Permita pop-ups para este site.', 5000); else toast('Janela da TV aberta. Arraste-a para a tela externa e toque nela para tela cheia.', 5000);
+  const w = feat ? window.open(url, 'palco-tv', feat) : window.open(url, 'palco-tv');
+  if (!w) { renderTvDlg(); $('#dlg').hidden = false; toast('O Safari bloqueou a janela. Permita pop-ups para este site ou use o endereço abaixo.', 6000); }
+  else toast(IS_IPAD ? 'Janela da TV aberta. Arraste-a (ou a aba, segurando) até a tela externa e toque nela para tela cheia.' : 'Janela da TV aberta. Arraste-a para a tela externa e toque nela para tela cheia.', 7000);
 }
 
 /* ---------- salvar / abrir projeto (anotações + notas) ---------- */
@@ -686,11 +691,11 @@ function buildUi() {
   $('#btnBlack').onclick = () => setBlack(!S.black); $('#btnFreeze').onclick = () => setFreeze(!S.freeze); $('#btnAnnTv').onclick = () => setShowAnn(!S.showAnn);
   $('#projIn').onchange = (e) => { if (e.target.files[0]) loadProject(e.target.files[0]); e.target.value = ''; };
   $('#btnOpen').onclick = () => $('#fileIn').click(); $('#fileIn').onchange = (e) => { handleFiles(e.target.files); e.target.value = ''; };
-  $('#btnTv').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); };
-  $('#helpBtn0').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; };
+  $('#btnTv').onclick = () => { openTvWindow(); };
+  $('#helpBtn0').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); };
   $('#dlgX').onclick = () => { $('#dlg').hidden = true; }; $('#keysX').onclick = () => { $('#keys').hidden = true; }; $('#keys').addEventListener('click', (e) => { if (e.target.id === 'keys') $('#keys').hidden = true; }); $('#dlg').addEventListener('click', (e) => { if (e.target.id === 'dlg') $('#dlg').hidden = true; });
   document.body.classList.toggle('ipad', IS_IPAD);
-  $('#tvLink').addEventListener('click', (e) => { Net.startPeer(); if (!IS_IPAD) { e.preventDefault(); openTvWindow(); } });
+  $('#tvLink').addEventListener('click', (e) => { e.preventDefault(); openTvWindow(); });
   $('#copyTv').onclick = copyTvUrl; $('#enablePeer').onclick = () => Net.startPeer(); $('#goClean').onclick = () => setClean(true); $('#cbExit').onclick = () => setClean(false);
   $('#btnMenu').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
   document.addEventListener('click', (e) => { if (!e.target.closest('#menu')) $('#menu').hidden = true; });
@@ -702,8 +707,9 @@ function buildUi() {
     else if (a === 'load') $('#projIn').click();
     else if (a === 'clearslide') clearSlide();
     else if (a === 'clean') setClean(true);
-    else if (a === 'help') { renderTvDlg(); $('#dlg').hidden = false; }
+    else if (a === 'help') { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); }
     else if (a === 'keys') { $('#keys').hidden = false; }
+    else if (a === 'tvopts') { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); }
     else if (a === 'finger') { S.finger = ({ auto: 'draw', draw: 'nav', nav: 'auto' })[S.finger]; store.set('palco-finger', S.finger); updateFingerLabel(); }
     else if (a === 'clearall') { if (confirm('Apagar as anotações de TODOS os slides?')) { S.ann = {}; S.hist = {}; S.redo = {}; if (S.doc) { S.ann[S.idx] = []; stageBox.strokes = S.ann[S.idx]; stageBox.schedule(); if (S.aud) emit({ t: 'strokes', i: S.aud.i, strokes: [] }); } persist(); updateNav(); } }
   });
