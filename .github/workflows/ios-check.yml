@@ -13,7 +13,9 @@ jobs:
       - run: npm ci
       - run: npm run prepare:www && npx cap sync ios
       - name: Compilar para simulador (sem assinatura)
+        shell: bash
         run: |
           cd ios/App
-          xcodebuild -project App.xcodeproj -scheme App -sdk iphonesimulator -configuration Debug \
-            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build | tail -40
+          set -o pipefail
+          xcodebuild -workspace App.xcworkspace -scheme App -sdk iphonesimulator -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build | tail -60

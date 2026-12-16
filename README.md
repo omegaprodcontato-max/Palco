@@ -37,7 +37,7 @@ Os workflows rodam manualmente (*Run workflow*) ou ao criar uma tag `vX.Y.Z` (os
 ### iPhone / iPad (conta Apple Developer)
 Precisa de um Mac com Xcode 15+.
 1. `git clone` este repositório e rode `npm install && npm run cap:sync`.
-2. `npx cap open ios` (abre `ios/App/App.xcodeproj`).
+2. `npx cap open ios` (abre `ios/App/App.xcworkspace`; precisa do CocoaPods: `sudo gem install cocoapods`).
 3. Em *Signing & Capabilities* escolha o seu **Team** e, se precisar, troque o Bundle Identifier (`com.omegaprod.palco`) por um único da sua conta.
 4. Conecte o aparelho, selecione-o e ▶︎ **Run** (instala direto) — ou *Product › Archive › Distribute App* para **TestFlight / App Store Connect**.
 
