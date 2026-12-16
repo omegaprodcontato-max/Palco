@@ -2,6 +2,8 @@ name: Instaladores desktop (Windows, macOS, Linux)
 on:
   push:
     tags: ['v*']
+    branches: [main]
+    paths: ['.github/workflows/desktop.yml', 'electron/**', 'android/**', 'package.json']
   workflow_dispatch:
 jobs:
   build:

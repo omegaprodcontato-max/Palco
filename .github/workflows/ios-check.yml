@@ -2,7 +2,7 @@ name: iOS (verificação de compilação)
 on:
   workflow_dispatch:
   push:
-    paths: ['ios/**', 'app.js', 'capacitor.config.json']
+    paths: ['ios/**', 'app.js', 'capacitor.config.json', '.github/workflows/ios-check.yml']
 jobs:
   build:
     runs-on: macos-latest
