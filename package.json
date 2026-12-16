@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "description": "Palco - apresentação com iPad/Pencil e tela externa",
   "main": "electron/main.js",
-  "author": "Omega Prod",
+  "author": {
+    "name": "Omega Prod",
+    "email": "noreply@users.noreply.github.com"
+  },
   "license": "UNLICENSED",
   "private": true,
   "scripts": {
@@ -78,5 +81,6 @@
       "category": "Office",
       "icon": "build/icon.png"
     }
-  }
+  },
+  "homepage": "https://omegaprodcontato-max.github.io/Palco/"
 }
