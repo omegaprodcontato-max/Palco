@@ -1,0 +1,82 @@
+{
+  "name": "palco",
+  "version": "1.0.0",
+  "description": "Palco - apresentação com iPad/Pencil e tela externa",
+  "main": "electron/main.js",
+  "author": "Omega Prod",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "prepare:www": "node scripts/prepare.js",
+    "start": "node scripts/prepare.js && electron .",
+    "dist": "node scripts/prepare.js && electron-builder",
+    "dist:win": "node scripts/prepare.js && electron-builder --win",
+    "dist:mac": "node scripts/prepare.js && electron-builder --mac",
+    "dist:linux": "node scripts/prepare.js && electron-builder --linux",
+    "cap:sync": "node scripts/prepare.js && cap sync"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^6.2.4",
+    "@capacitor/cli": "^6.2.4",
+    "@capacitor/core": "^6.2.4",
+    "@capacitor/ios": "^6.2.4",
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.omegaprod.palco",
+    "productName": "Palco",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "electron/**",
+      "www/**",
+      "package.json"
+    ],
+    "fileAssociations": [
+      {
+        "ext": "pdf",
+        "name": "PDF",
+        "role": "Viewer"
+      },
+      {
+        "ext": "pptx",
+        "name": "PowerPoint",
+        "role": "Viewer"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.png"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office",
+      "icon": "build/icon.png"
+    }
+  }
+}

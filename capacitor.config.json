@@ -1,0 +1,8 @@
+{
+  "appId": "com.omegaprod.palco",
+  "appName": "Palco",
+  "webDir": "www",
+  "backgroundColor": "#111111",
+  "ios": { "contentInset": "never", "allowsLinkPreview": false },
+  "android": { "allowMixedContent": false }
+}

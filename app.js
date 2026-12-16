@@ -10,6 +10,15 @@ const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
 const params = new URLSearchParams(location.search);
 const IS_AUD = params.get('view') === 'audience';
+/* Plataforma: Electron (Windows/Mac/Linux), Capacitor (iOS/Android) ou navegador comum. */
+const ELECTRON = window.palcoNative || null;
+const CAPN = (window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()) ? window.Capacitor : null;
+const NativeDisplay = CAPN && CAPN.registerPlugin ? CAPN.registerPlugin('PalcoDisplay') : null;
+const IS_NATIVE_APP = !!(ELECTRON || CAPN);
+function b64FromBuf(buf) { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }
+function bufFromB64(b) { const s = atob(b), u = new Uint8Array(s.length); for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i); return u.buffer; }
+const toWire = (m) => JSON.stringify(m, (k, v) => (v instanceof ArrayBuffer ? { __ab: b64FromBuf(v) } : v));
+const fromWire = (j) => JSON.parse(j, (k, v) => (v && typeof v === 'object' && v.__ab ? bufFromB64(v.__ab) : v));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -127,11 +136,12 @@ function startAudience() {
   const viewer = new Viewer($('#audRoot'));
   const room = (params.get('room') || '').toUpperCase(); const via = params.get('via') || 'remote';
   const msg = $('#audMsg');
-  const myId = uid(); let bcRef = null, connRef = null, cmdN = 0;
-  const out = (m) => { m.cid = myId + ':' + (++cmdN); try { if (bcRef) bcRef.postMessage(m); } catch (e) { /* ok */ } try { if (connRef && connRef.open) connRef.send(m); } catch (e) { /* ok */ } };
+  const myId = uid(); let bcRef = null, connRef = null, nativeOut = null, cmdN = 0;
+  const out = (m) => { m.cid = myId + ':' + (++cmdN); try { if (bcRef) bcRef.postMessage(m); } catch (e) { /* ok */ } try { if (connRef && connRef.open) connRef.send(m); } catch (e) { /* ok */ } if (nativeOut) nativeOut(m); };
   window.addEventListener('keydown', (e) => {
     if (e.target.matches && e.target.matches('input')) return;
-    if (e.key === 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === 'Escape') { if (ELECTRON && ELECTRON.closeAudience) ELECTRON.closeAudience(); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.key === 'f' || e.key === 'F') { aud.click(); e.preventDefault(); return; }
     e.preventDefault(); out({ t: 'cmd', e: { key: e.key, shiftKey: e.shiftKey } });
   });
@@ -145,6 +155,12 @@ function startAudience() {
   let idle; const hideCursor = () => { aud.style.cursor = 'default'; clearTimeout(idle); idle = setTimeout(() => { aud.style.cursor = 'none'; }, 2000); };
   aud.addEventListener('mousemove', hideCursor);
 
+  if (via === 'native') {
+    const post = (m) => { const j = toWire(m); try { if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.palco) window.webkit.messageHandlers.palco.postMessage(j); else if (window.PalcoBridge) window.PalcoBridge.post(j); } catch (e) { /* ok */ } };
+    nativeOut = post; window.__palcoRecv = (j) => { try { onMsg(fromWire(j)); } catch (e) { console.error(e); } };
+    msg.textContent = 'Aguardando o apresentador…'; post({ t: 'hello', id: myId, via: 'native' }); setInterval(() => post({ t: 'ping', id: myId }), 4000);
+    return;
+  }
   if (!room) {
     msg.textContent = 'Digite o código mostrado no iPad.'; $('#audForm').hidden = false; $('#audCode').focus();
     $('#audForm').addEventListener('submit', (e) => { e.preventDefault(); const c = $('#audCode').value.trim().toUpperCase(); if (c) location.search = '?view=audience&room=' + encodeURIComponent(c); });
@@ -163,7 +179,8 @@ function startAudience() {
 
   // remoto (outro aparelho) via PeerJS
   let peer = null, conn = null, pingT = null;
-  const retry = () => { clearInterval(pingT); setTimeout(connect, 3000); };
+  let retrying = false;
+  const retry = () => { clearInterval(pingT); if (retrying) return; retrying = true; setTimeout(() => { retrying = false; connect(); }, 3000); };
   async function connect() {
     try { if (peer) peer.destroy(); } catch (e) { /* ok */ }
     try { await lib('vendor/peerjs.min.js'); } catch (e) { msg.textContent = 'Sem acesso ao serviço de conexão. Verifique a internet.'; return retry(); }
@@ -207,7 +224,7 @@ function showLoad(msg, err) { const m = $('#loadMsg'); m.hidden = !msg; m.textCo
 
 async function openPdf(file) {
   const L = await import('./vendor/pdf.min.mjs'); L.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.mjs';
-  const pdf = await L.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const pdf = await L.getDocument({ data: new Uint8Array(await file.arrayBuffer()), standardFontDataUrl: 'vendor/standard_fonts/', cMapUrl: 'vendor/cmaps/', cMapPacked: true, wasmUrl: 'vendor/wasm/', iccUrl: 'vendor/iccs/' }).promise;
   return {
     name: file.name, key: `${file.name}|${file.size}|${pdf.numPages}`, count: pdf.numPages,
     async render(i) {
@@ -253,7 +270,7 @@ async function handleFiles(list) {
 }
 
 /* ---------- cache de slides renderizados ---------- */
-function ensure(i) { if (!cache.has(i)) cache.set(i, renderSlide(i)); return cache.get(i); }
+function ensure(i) { if (!cache.has(i)) { const p = renderSlide(i); cache.set(i, p); p.catch(() => { if (cache.get(i) === p) cache.delete(i); }); } return cache.get(i); }
 async function renderSlide(i) {
   const gen = S.gen; const c = await S.doc.render(i);
   const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.9));
@@ -288,10 +305,19 @@ const Net = {
     if (this.bc) this.bc.close();
     this.bc = new BroadcastChannel('palco-' + this.room);
     this.bc.onmessage = (e) => this.onMsg(e.data, null);
+    if (NativeDisplay && !this._nl) {
+      this._nl = true;
+      NativeDisplay.addListener('display', (e) => { try { this.onMsg(fromWire(e.json), null); } catch (x) { console.error(x); } });
+      NativeDisplay.addListener('displaysChanged', (e) => { if (!e.count) this.native = false; if (!$('#settings').hidden) refreshScreens(); });
+    }
+    if (ELECTRON && ELECTRON.onDisplaysChanged && !this._el) { this._el = true; ELECTRON.onDisplaysChanged(() => { if (!$('#settings').hidden) refreshScreens(); }); }
   },
   n: 0,
   stamp(m) { m.n = performance.timeOrigin + performance.now() + (++this.n) / 1000; return m; },
-  send(m) { this.stamp(m); try { this.bc.postMessage(m); } catch (e) { /* ok */ } for (const c of this.conns) if (c.open) { try { c.send(m); } catch (e) { /* ok */ } } },
+  native: false,
+  nativeSend(m) { if (this.native && NativeDisplay) { try { NativeDisplay.send({ json: toWire(m) }).catch(() => {}); } catch (e) { /* ok */ } } },
+  local(m) { try { this.bc.postMessage(m); } catch (e) { /* ok */ } this.nativeSend(m); },
+  send(m) { this.stamp(m); this.local(m); for (const c of this.conns) if (c.open) { try { c.send(m); } catch (e) { /* ok */ } } },
   onMsg(m, conn) {
     if (!m || !m.t) return;
     if (m.t === 'cmd') { if (m.cid && seenCmd.has(m.cid)) return; if (m.cid) { seenCmd.add(m.cid); if (seenCmd.size > 200) seenCmd.clear(); } onKey({ key: m.e.key, shiftKey: !!m.e.shiftKey, ctrlKey: false, metaKey: false, altKey: false }); return; }
@@ -302,8 +328,9 @@ const Net = {
       updateTv();
     }
   },
-  async startPeer() {
+  async startPeer(explicit) {
     if (this.peer) return;
+    if (!explicit && IS_NATIVE_APP) return; // app instalado não precisa do serviço de pareamento, a menos que o usuário peça
     this.peerState = 'loading'; updatePeerUi();
     try { await lib('vendor/peerjs.min.js'); } catch (e) { this.peerState = 'error'; updatePeerUi('Não foi possível carregar a biblioteca de conexão.'); return; }
     const make = () => {
@@ -316,7 +343,8 @@ const Net = {
       });
       p.on('error', (e) => {
         if (e.type === 'unavailable-id') { try { p.destroy(); } catch (x) { /* ok */ } this.room = newRoom(); this.init(); renderTvDlg(); make(); return; }
-        this.peerState = 'error'; updatePeerUi('Falha na conexão: ' + (e.type || e.message));
+        this.peerState = 'error'; try { p.destroy(); } catch (x) { /* ok */ } if (this.peer === p) this.peer = null;
+        updatePeerUi('Falha na conexão (' + (e.type || e.message) + '). Verifique a internet e toque em Ativar conexão.');
       });
       p.on('disconnected', () => { try { p.reconnect(); } catch (e) { /* ok */ } });
     };
@@ -329,7 +357,7 @@ function visibleStrokes(i) { return S.showAnn ? (S.ann[i] || []) : []; }
 function emit(m) { if (S.freeze && m.t !== 'black') return; viewer.handle(m); Net.send(m); }
 async function pushSlide() {
   if (S.freeze || !S.doc) return;
-  const tok = ++S.pushTok, i = S.idx; const sl = await ensure(i); if (tok !== S.pushTok) return;
+  const tok = ++S.pushTok, i = S.idx; let sl; try { sl = await ensure(i); } catch (e) { return; } if (tok !== S.pushTok) return;
   S.aud = { i, sl };
   const strokes = visibleStrokes(i);
   viewer.handle({ t: 'slide', i, img: sl.blob, w: sl.w, h: sl.h, strokes });
@@ -337,14 +365,15 @@ async function pushSlide() {
   Net.send({ t: 'slide', i, img: buf, w: sl.w, h: sl.h, strokes });
 }
 async function sendFull(conn) {
-  if (!S.aud) { const m = Net.stamp({ t: 'black', on: S.black }); if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else Net.send(m); return; }
+  if (!S.aud) { const m = Net.stamp({ t: 'black', on: S.black }); if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else Net.local(m); return; }
   const { i, sl } = S.aud; const buf = await sl.buffer();
   const msgs = [Net.stamp({ t: 'slide', i, img: buf, w: sl.w, h: sl.h, strokes: visibleStrokes(i) }), Net.stamp({ t: 'black', on: S.black })];
-  for (const m of msgs) { if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else { try { Net.bc.postMessage(m); } catch (e) { /* ok */ } } }
+  for (const m of msgs) { if (conn) { try { conn.send(m); } catch (e) { /* ok */ } } else Net.local(m); }
 }
 
 /* ---------- iniciar documento ---------- */
 async function startDoc(doc) {
+  persistNow(); // grava o documento anterior antes de trocar
   S.gen++; cache.forEach((p) => p.then((s) => URL.revokeObjectURL(s.url)).catch(() => {})); cache = new Map();
   Object.assign(S, { doc, idx: 0, ann: {}, hist: {}, redo: {}, notes: {}, notesDef: {}, aud: null, freeze: false, black: false, key: doc.key });
   const saved = store.get('palco:' + doc.key, null); if (saved) { S.ann = saved.ann || {}; S.notes = saved.notes || {}; }
@@ -355,23 +384,25 @@ async function startDoc(doc) {
     const b = mk('button', 'th', strip); mk('img', '', b).alt = ''; mk('b', '', b).textContent = i + 1; b.onclick = () => go(i); thumbs.push(b);
   }
   S.timer = { run: false, t0: 0, acc: 0 }; updateTimer();
-  await go(0, true); prerender(S.gen);
+  await go(0, true); prerender(S.gen); maybeAutoOpen();
   Net.send({ t: 'black', on: false });
 }
 
 /* ---------- navegação ---------- */
 async function go(n, force) {
   if (!S.doc) return; n = clamp(n, 0, S.doc.count - 1); if (n === S.idx && !force) return;
+  if (S.cancelDraw) S.cancelDraw();
   S.idx = n; const i = n;
   stageBox.laser(0, 0, false);
   if (!S.ann[i]) S.ann[i] = [];
   stageBox.strokes = S.ann[i]; stageBox.live.clear(); stageBox.temps = [];
   updateNav();
-  const sl = await ensure(i); if (S.idx !== i) return;
+  let sl; try { sl = await ensure(i); } catch (e) { console.error(e); toast('Não foi possível renderizar o slide ' + (i + 1) + '.', 5000); return; }
+  if (S.idx !== i) return;
   stageBox.setSlide(sl.url, sl.w, sl.h);
   pushSlide();
-  if (i + 1 < S.doc.count) ensure(i + 1).then((nx) => { if (S.idx === i) $('#nextImg').src = nx.url; }); else $('#nextImg').removeAttribute('src');
-  if (i + 1 < S.doc.count) ensure(i + 1); if (i > 0) ensure(i - 1);
+  if (i + 1 < S.doc.count) ensure(i + 1).then((nx) => { if (S.idx === i) $('#nextImg').src = nx.url; }).catch(() => {}); else $('#nextImg').removeAttribute('src');
+  if (i > 0) ensure(i - 1).catch(() => {});
   if (S.notesDef[i] === undefined) { S.notesDef[i] = ''; Promise.resolve(S.doc.notes(i)).then((t) => { S.notesDef[i] = t || ''; if (S.idx === i) loadNotes(); }).catch(() => {}); }
   loadNotes();
 }
@@ -415,6 +446,7 @@ function eraseAt(x, y) {
 
 function setupPointer() {
   const el = stageBox.root; let cur = null, swipe = null, flushT = 0, eraseSend = 0;
+  S.cancelDraw = () => { if (!cur) return; clearTimeout(flushT); flushT = 0; stageBox.live.delete('me'); if (cur.laser) laserSend([0, 0], false); cur = null; };
   const fingerDraws = () => S.finger === 'draw' || (S.finger === 'auto' && !S.penSeen);
   const flush = () => {
     flushT = 0; if (!cur || !cur.stroke || !cur.pending.length) return;
@@ -512,7 +544,7 @@ function updatePeerUi(err) {
 }
 const IS_IPAD = /iPad|iPhone/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const IS_STANDALONE = window.navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
-const tvUrl = () => new URL('./?view=audience&via=auto&room=' + Net.room, location.href.split(/[?#]/)[0]).href;
+const tvUrl = (via = 'auto') => new URL('./?view=audience&via=' + via + '&room=' + Net.room, location.href.split(/[?#]/)[0]).href;
 async function copyTvUrl() {
   const url = tvUrl(); let ok = false;
   try { await navigator.clipboard.writeText(url); ok = true; } catch (e) { /* tenta o método antigo */ }
@@ -522,19 +554,98 @@ async function copyTvUrl() {
   toast(ok ? 'Endereço copiado: ' + url : 'Não consegui copiar sozinho. Toque e segure o endereço mostrado e escolha Copiar.', 6000);
 }
 async function openTvWindow() {
-  Net.startPeer(); // permite a TV conectar mesmo se a janela abrir em outro contexto do Safari
+  Net.startPeer(); // permite a TV conectar mesmo se a janela abrir em outro contexto do navegador
   const url = tvUrl();
-  let feat = IS_IPAD ? undefined : 'popup,width=1280,height=720';
-  try {
-    if (!IS_IPAD && window.getScreenDetails) {
-      const sd = await window.getScreenDetails(); const ext = sd.screens.find((s) => s !== sd.currentScreen);
-      if (ext) feat = `popup,left=${ext.availLeft},top=${ext.availTop},width=${ext.availWidth},height=${ext.availHeight}`;
-    }
-  } catch (e) { /* sem permissão: abre janela comum */ }
-  const w = feat ? window.open(url, 'palco-tv', feat) : window.open(url, 'palco-tv');
-  if (!w) { renderTvDlg(); $('#dlg').hidden = false; toast('O Safari bloqueou a janela. Permita pop-ups para este site ou use o endereço abaixo.', 6000); }
+  const w = IS_IPAD ? window.open(url, 'palco-tv') : window.open(url, 'palco-tv', 'popup,width=1280,height=720');
+  if (!w) { renderTvDlg(); $('#dlg').hidden = false; toast('O navegador bloqueou a janela. Permita pop-ups para este site ou use o endereço abaixo.', 6000); }
   else toast(IS_IPAD ? 'Janela da TV aberta. Arraste-a (ou a aba, segurando) até a tela externa e toque nela para tela cheia.' : 'Janela da TV aberta. Arraste-a para a tela externa e toque nela para tela cheia.', 7000);
 }
+
+/* ---------- telas (monitor / TV) ---------- */
+const Screens = {
+  kind: ELECTRON ? 'electron' : NativeDisplay ? 'native' : (typeof window.getScreenDetails === 'function' ? 'web' : 'none'),
+  cache: [], sel: store.get('palco-screen', null), auto: store.get('palco-screen-auto', true), isOpen: false,
+  async list() {
+    if (this.kind === 'electron') {
+      this.cache = (await ELECTRON.displays()).map((d, i) => ({ id: String(d.id), label: d.label || `Tela ${i + 1}`, w: d.bounds.width, h: d.bounds.height, primary: !!d.primary }));
+    } else if (this.kind === 'native') {
+      const r = await NativeDisplay.list(); this.cache = (r.displays || []).map((d) => ({ id: String(d.id), label: d.name || 'Tela externa', w: d.width, h: d.height, primary: false }));
+    } else if (this.kind === 'web') {
+      const det = await window.getScreenDetails();
+      this.cache = det.screens.map((sc, i) => ({ id: `${sc.left},${sc.top},${sc.width}x${sc.height}`, label: sc.label || `Tela ${i + 1}`, w: sc.width, h: sc.height, primary: !!sc.isPrimary, _s: sc }));
+    } else this.cache = [];
+    return this.cache;
+  },
+  pick() { const l = this.cache; if (!l.length) return null; return l.find((x) => x.id === this.sel) || l.find((x) => !x.primary) || l[0]; },
+  async open(t) {
+    const multi = this.cache.length > 1;
+    if (this.kind === 'electron') await ELECTRON.openAudience({ displayId: t.id, fullscreen: multi, url: tvUrl('local') });
+    else if (this.kind === 'native') { await NativeDisplay.open({ id: t.id }); Net.native = true; }
+    else {
+      const sc = t._s; const feat = multi && sc ? `popup,left=${sc.availLeft},top=${sc.availTop},width=${sc.availWidth},height=${sc.availHeight}` : 'popup,width=1280,height=720';
+      Net.startPeer(); if (!window.open(tvUrl('auto'), 'palco-tv', feat)) throw new Error('popup');
+    }
+    this.isOpen = true;
+  },
+  async close() {
+    if (this.kind === 'electron') await ELECTRON.closeAudience(); else if (this.kind === 'native') { await NativeDisplay.close(); Net.native = false; }
+    this.isOpen = false;
+  },
+  async identify() {
+    if (this.kind === 'electron') return ELECTRON.identify();
+    if (this.kind !== 'web') return;
+    this.cache.forEach((t, i) => {
+      const sc = t._s; if (!sc) return;
+      const w = window.open('', '_blank', `popup,left=${sc.availLeft},top=${sc.availTop},width=${Math.min(600, sc.availWidth)},height=${Math.min(400, sc.availHeight)}`);
+      if (w) { w.document.write(`<body style="margin:0;background:#4da3ff;color:#04121f;font:700 160px sans-serif;display:grid;place-items:center">${i + 1}</body>`); setTimeout(() => w.close(), 2500); }
+    });
+  },
+};
+async function openTv() {
+  if (Screens.kind === 'none') { openTvWindow(); return; }
+  try {
+    const list = await Screens.list();
+    if (!list.length) { toast(Screens.kind === 'native' ? 'Nenhuma tela externa detectada. Conecte HDMI/USB-C ou ative o AirPlay (modo estendido).' : 'Nenhuma tela detectada.', 6000); return; }
+    if (list.length > 1 && !Screens.sel) { openSettings(); toast('Há mais de uma tela. Escolha em qual mostrar a apresentação.', 5000); return; }
+    const t = Screens.pick(); await Screens.open(t);
+    toast(`Apresentação enviada para: ${t.label}.` + (Screens.kind === 'web' ? ' Toque na janela para tela cheia.' : ''), 5000);
+  } catch (e) {
+    console.warn(e);
+    if (Screens.kind === 'web') { if (e && e.name === 'NotAllowedError') toast('Permita “Gerenciar janelas” para escolher a tela. Abrindo janela comum.', 5000); openTvWindow(); }
+    else toast('Não foi possível abrir a tela da apresentação.', 5000);
+  }
+}
+function screenText(t) { return `${t.label}${t.primary ? ' (principal)' : ''} — ${t.w}×${t.h}`; }
+async function refreshScreens() {
+  const sel = $('#screenSel'), st = $('#screenState'); $('#screenBox').dataset.kind = Screens.kind;
+  if (Screens.kind === 'none') { sel.innerHTML = ''; st.textContent = 'Este navegador não deixa escolher a tela. Use o Chrome/Edge no computador ou o app instalado.'; return; }
+  try {
+    const list = await Screens.list();
+    sel.innerHTML = ''; list.forEach((t, i) => { const o = document.createElement('option'); o.value = t.id; o.textContent = `${i + 1}. ${screenText(t)}`; sel.append(o); });
+    const p = Screens.pick(); if (p) sel.value = p.id;
+    st.textContent = !list.length ? (Screens.kind === 'native' ? 'Nenhuma tela externa conectada.' : 'Nenhuma tela detectada.') : list.length > 1 ? `${list.length} telas detectadas. A apresentação vai em tela cheia na tela escolhida.` : 'Só uma tela detectada: a apresentação abre em janela (não cobre o seu painel).';
+  } catch (e) { st.textContent = Screens.kind === 'web' ? 'Toque em “Detectar telas” e permita “Gerenciar janelas”.' : 'Não consegui listar as telas.'; }
+}
+function openSettings() { $('#settings').hidden = false; $('#screenAuto').checked = !!Screens.auto; updateInstallUi(); if (Screens.kind !== 'web') refreshScreens(); else { $('#screenBox').dataset.kind = 'web'; if (Screens.cache.length) refreshScreens(); else $('#screenState').textContent = 'Toque em “Detectar telas” para o navegador listar os monitores.'; } }
+let autoTried = false;
+async function maybeAutoOpen() {
+  if (autoTried || !Screens.auto || !IS_NATIVE_APP || Screens.isOpen) return; autoTried = true;
+  try { const l = await Screens.list(); const ext = l.find((x) => !x.primary); if (ext) { const t = l.find((x) => x.id === Screens.sel) || ext; await Screens.open(t); } } catch (e) { /* sem tela externa */ }
+}
+
+/* ---------- instalar o app (PWA) ---------- */
+let deferredInstall = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; updateInstallUi(); });
+window.addEventListener('appinstalled', () => { deferredInstall = null; updateInstallUi(); toast('Palco instalado.'); });
+function updateInstallUi() {
+  const box = $('#installBox'); if (!box) return;
+  const hide = IS_NATIVE_APP || IS_STANDALONE; box.hidden = hide; if (hide) return;
+  const b = $('#installBtn'), t = $('#installText');
+  if (deferredInstall) { b.hidden = false; t.textContent = 'Instale o Palco como app: ícone próprio, tela cheia e funciona offline.'; }
+  else if (IS_IPAD) { b.hidden = true; t.textContent = 'No iPhone/iPad: toque em Compartilhar ▸ Adicionar à Tela de Início.'; }
+  else { b.hidden = true; t.textContent = 'No Chrome/Edge: ícone de instalar na barra de endereço, ou menu ⋮ ▸ Instalar Palco. No Safari do Mac: Arquivo ▸ Adicionar ao Dock.'; }
+}
+async function installApp() { if (!deferredInstall) return; deferredInstall.prompt(); try { await deferredInstall.userChoice; } catch (e) { /* ok */ } deferredInstall = null; updateInstallUi(); }
 
 /* ---------- salvar / abrir projeto (anotações + notas) ---------- */
 function saveProject() {
@@ -608,7 +719,7 @@ function toggleFullscreen() {
   try { if (on) (document.exitFullscreen || document.webkitExitFullscreen).call(document); else { const p = (el.requestFullscreen || el.webkitRequestFullscreen).call(el); if (p && p.catch) p.catch(() => {}); } } catch (e) { /* sem suporte */ }
 }
 const seenCmd = new Set();
-function closeOverlays() { let any = false; for (const sel of ['#dlg', '#keys', '#menu']) { const e = $(sel); if (!e.hidden) { e.hidden = true; any = true; } } return any; }
+function closeOverlays() { let any = false; for (const sel of ['#dlg', '#keys', '#settings', '#menu']) { const e = $(sel); if (!e.hidden) { e.hidden = true; any = true; } } return any; }
 function onKey(e) {
   const k = e.key, mod = e.ctrlKey || e.metaKey, lk = k.length === 1 ? k.toLowerCase() : k;
   if (k === 'Escape') {
@@ -691,12 +802,20 @@ function buildUi() {
   $('#btnBlack').onclick = () => setBlack(!S.black); $('#btnFreeze').onclick = () => setFreeze(!S.freeze); $('#btnAnnTv').onclick = () => setShowAnn(!S.showAnn);
   $('#projIn').onchange = (e) => { if (e.target.files[0]) loadProject(e.target.files[0]); e.target.value = ''; };
   $('#btnOpen').onclick = () => $('#fileIn').click(); $('#fileIn').onchange = (e) => { handleFiles(e.target.files); e.target.value = ''; };
-  $('#btnTv').onclick = () => { openTvWindow(); };
+  $('#btnTv').onclick = () => { openTv(); };
   $('#helpBtn0').onclick = () => { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); };
   $('#dlgX').onclick = () => { $('#dlg').hidden = true; }; $('#keysX').onclick = () => { $('#keys').hidden = true; }; $('#keys').addEventListener('click', (e) => { if (e.target.id === 'keys') $('#keys').hidden = true; }); $('#dlg').addEventListener('click', (e) => { if (e.target.id === 'dlg') $('#dlg').hidden = true; });
   document.body.classList.toggle('ipad', IS_IPAD);
   $('#tvLink').addEventListener('click', (e) => { e.preventDefault(); openTvWindow(); });
-  $('#copyTv').onclick = copyTvUrl; $('#enablePeer').onclick = () => Net.startPeer(); $('#goClean').onclick = () => setClean(true); $('#cbExit').onclick = () => setClean(false);
+  $('#copyTv').onclick = copyTvUrl;
+  $('#settingsX').onclick = () => { $('#settings').hidden = true; }; $('#settings').addEventListener('click', (e) => { if (e.target.id === 'settings') $('#settings').hidden = true; });
+  $('#screenSel').onchange = (e) => { Screens.sel = e.target.value; store.set('palco-screen', Screens.sel); };
+  $('#screenRefresh').onclick = () => refreshScreens(); $('#screenIdentify').onclick = () => Screens.identify().catch(() => {});
+  $('#screenOpen').onclick = async () => { const t = Screens.cache.find((x) => x.id === $('#screenSel').value) || Screens.pick(); if (!t) { toast('Nenhuma tela para usar.'); return; } Screens.sel = t.id; store.set('palco-screen', t.id); try { await Screens.open(t); toast('Apresentação enviada para: ' + t.label, 4000); } catch (e) { toast('Não foi possível abrir nessa tela.', 4000); } };
+  $('#screenClose').onclick = () => { Screens.close().catch(() => {}); };
+  $('#screenAuto').onchange = (e) => { Screens.auto = e.target.checked; store.set('palco-screen-auto', Screens.auto); };
+  if (ELECTRON && ELECTRON.onOpenFile) ELECTRON.onOpenFile((f) => handleFiles([new File([f.data], f.name)]));
+  $('#installBtn').onclick = installApp; $('#btnSettings').onclick = openSettings; $('#enablePeer').onclick = () => Net.startPeer(true); $('#goClean').onclick = () => setClean(true); $('#cbExit').onclick = () => setClean(false);
   $('#btnMenu').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
   document.addEventListener('click', (e) => { if (!e.target.closest('#menu')) $('#menu').hidden = true; });
   $('#menu').addEventListener('click', (e) => {
@@ -709,6 +828,7 @@ function buildUi() {
     else if (a === 'clean') setClean(true);
     else if (a === 'help') { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); }
     else if (a === 'keys') { $('#keys').hidden = false; }
+    else if (a === 'settings') openSettings();
     else if (a === 'tvopts') { renderTvDlg(); $('#dlg').hidden = false; Net.startPeer(); }
     else if (a === 'finger') { S.finger = ({ auto: 'draw', draw: 'nav', nav: 'auto' })[S.finger]; store.set('palco-finger', S.finger); updateFingerLabel(); }
     else if (a === 'clearall') { if (confirm('Apagar as anotações de TODOS os slides?')) { S.ann = {}; S.hist = {}; S.redo = {}; if (S.doc) { S.ann[S.idx] = []; stageBox.strokes = S.ann[S.idx]; stageBox.schedule(); if (S.aud) emit({ t: 'strokes', i: S.aud.i, strokes: [] }); } persist(); updateNav(); } }
@@ -745,7 +865,12 @@ if (IS_AUD) {
   if (document.readyState !== 'loading') startAudience();
 } else {
   const boot = () => { $('#presenter').hidden = false; Net.init(); buildUi(); renderTvDlg(); updateTv();
-    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+    if ('serviceWorker' in navigator && location.protocol.startsWith('http') && !IS_NATIVE_APP) {
+      const had = !!navigator.serviceWorker.controller; let reloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => { if (!had || reloading) return; if (!S.doc) { reloading = true; location.reload(); } else toast('Nova versão instalada. Ela entra em uso na próxima vez que abrir o app.', 6000); });
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    }
+    updateInstallUi();
     window.__palco = { S, go, handleFiles, Net, setTool, ensure }; };
   document.addEventListener('DOMContentLoaded', boot);
   if (document.readyState !== 'loading') boot();
